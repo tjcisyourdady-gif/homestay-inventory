@@ -1,4 +1,4 @@
-import { Capacitor } from '@capacitor/core';
+import { Capacitor, registerPlugin, type PluginListenerHandle } from '@capacitor/core';
 import { Browser } from '@capacitor/browser';
 
 export interface ReleaseUpdateInfo {
@@ -11,14 +11,44 @@ export interface ReleaseUpdateInfo {
   htmlUrl: string;
   directApkUrl: string | null;
   mirrorApkUrl: string | null;
+  apkUrls: string[];
+  apkFileName: string;
   apkSizeBytes: number | null;
 }
+
+export interface ApkDownloadProgress {
+  progress: number; // 0..100, or -1 if unknown
+  downloadedBytes: number;
+  totalBytes: number;
+  speedBytesPerSec?: number;
+  message: string;
+}
+
+export interface ApkInstallResult {
+  status: 'installing' | 'needs_permission';
+  fileName: string;
+}
+
+interface ApkUpdaterPluginInterface {
+  downloadAndInstall(options: { urls: string[]; fileName: string }): Promise<ApkInstallResult>;
+  installDownloaded(options: { fileName: string }): Promise<ApkInstallResult>;
+  addListener(
+    eventName: 'downloadProgress',
+    listenerFunc: (event: ApkDownloadProgress) => void
+  ): Promise<PluginListenerHandle>;
+}
+
+const ApkUpdater = registerPlugin<ApkUpdaterPluginInterface>('ApkUpdater');
 
 export function getRuntimePlatform(): 'android-apk' | 'ios-native' | 'pwa-web' {
   if (Capacitor.isNativePlatform()) {
     return Capacitor.getPlatform() === 'android' ? 'android-apk' : 'ios-native';
   }
   return 'pwa-web';
+}
+
+export function supportsInAppApkUpdate(): boolean {
+  return Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
 }
 
 export function getAppVersion(): string {
@@ -84,6 +114,8 @@ export async function checkGitHubReleaseUpdate(
         htmlUrl: `https://github.com/${cleanRepo}/releases`,
         directApkUrl: null,
         mirrorApkUrl: null,
+        apkUrls: [],
+        apkFileName: `homestay-inventory-v${currentVersion}.apk`,
         apkSizeBytes: null,
       };
     }
@@ -96,7 +128,18 @@ export async function checkGitHubReleaseUpdate(
     const latestVersion = (data.tag_name || currentVersion).replace(/^v/i, '');
     const apkAsset = (data.assets ?? []).find((a) => a.name.toLowerCase().endsWith('.apk'));
     const directApkUrl = apkAsset?.browser_download_url ?? null;
-    const mirrorApkUrl = directApkUrl && useChinaMirror ? `https://gh-proxy.com/${directApkUrl}` : directApkUrl;
+    const mirrorApkUrl = directApkUrl && useChinaMirror ? `https://ghfast.top/${directApkUrl}` : directApkUrl;
+
+    const apkUrls: string[] = [];
+    if (directApkUrl) {
+      if (useChinaMirror) {
+        apkUrls.push(`https://ghfast.top/${directApkUrl}`);
+        apkUrls.push(`https://hk.gh-proxy.org/${directApkUrl}`);
+        apkUrls.push(`https://gh-proxy.org/${directApkUrl}`);
+        apkUrls.push(`https://gh-proxy.com/${directApkUrl}`);
+      }
+      apkUrls.push(directApkUrl);
+    }
 
     return {
       hasUpdate: compareSemver(latestVersion, currentVersion) > 0,
@@ -108,11 +151,30 @@ export async function checkGitHubReleaseUpdate(
       htmlUrl: data.html_url,
       directApkUrl,
       mirrorApkUrl,
+      apkUrls,
+      apkFileName: apkAsset?.name || `homestay-inventory-v${latestVersion}.apk`,
       apkSizeBytes: apkAsset?.size ?? null,
     };
   } finally {
     clearTimeout(timeout);
   }
+}
+
+export async function downloadAndInstallApkInApp(
+  urls: string[],
+  fileName: string,
+  onProgress: (p: ApkDownloadProgress) => void
+): Promise<ApkInstallResult> {
+  const listener = await ApkUpdater.addListener('downloadProgress', onProgress);
+  try {
+    return await ApkUpdater.downloadAndInstall({ urls, fileName });
+  } finally {
+    await listener.remove();
+  }
+}
+
+export async function installCachedApkInApp(fileName: string): Promise<ApkInstallResult> {
+  return ApkUpdater.installDownloaded({ fileName });
 }
 
 export async function openExternalDownload(url: string): Promise<void> {
@@ -123,8 +185,16 @@ export async function openExternalDownload(url: string): Promise<void> {
   }
 }
 
-export function formatFileSize(bytes: number | null): string {
+export function formatFileSize(bytes: number | null | undefined): string {
   if (!bytes || bytes <= 0) return '';
   const mb = bytes / (1024 * 1024);
   return `${mb.toFixed(1)} MB`;
+}
+
+export function formatSpeed(bytesPerSec: number | undefined): string {
+  if (!bytesPerSec || bytesPerSec <= 0) return '';
+  if (bytesPerSec >= 1024 * 1024) {
+    return `${(bytesPerSec / (1024 * 1024)).toFixed(1)} MB/s`;
+  }
+  return `${Math.round(bytesPerSec / 1024)} KB/s`;
 }
