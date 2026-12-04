@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">民宿盘点</string>
+    <string name="title_activity_main">民宿盘点</string>
+    <string name="package_name">com.tjc.homestay.inventory</string>
+    <string name="custom_url_scheme">com.tjc.homestay.inventory</string>
+</resources>
