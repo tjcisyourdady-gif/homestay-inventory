@@ -1,0 +1,111 @@
+name: Build & Release Android APK
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '发布版本号（如 1.0.0，留空则读取 package.json）'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Resolve Version
+        id: ver
+        shell: bash
+        run: |
+          if [[ "${{ github.ref_type }}" == "tag" ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+          elif [[ -n "${{ github.event.inputs.version }}" ]]; then
+            VER="${{ github.event.inputs.version }}"
+            VER="${VER#v}"
+          else
+            VER=$(node -p "require('./package.json').version")
+          fi
+          IFS='.' read -r MAJ MIN PAT <<< "$VER"
+          MAJ=${MAJ:-1}; MIN=${MIN:-0}; PAT=${PAT:-0}
+          CODE=$((MAJ * 10000 + MIN * 100 + PAT))
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VER" >> "$GITHUB_OUTPUT"
+          echo "code=$CODE" >> "$GITHUB_OUTPUT"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build web bundle for APK
+        env:
+          VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
+          VITE_DEFAULT_WORKSPACE: ${{ secrets.VITE_DEFAULT_WORKSPACE }}
+        run: npm run build:apk
+
+      - name: Sync Capacitor Android
+        run: npx cap sync android
+
+      - name: Decode Release Keystore (if configured)
+        id: ks
+        if: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+        shell: bash
+        run: |
+          echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 -d > "$GITHUB_WORKSPACE/android/app/release.keystore"
+          echo "path=$GITHUB_WORKSPACE/android/app/release.keystore" >> "$GITHUB_OUTPUT"
+
+      - name: Build Signed Release APK
+        working-directory: android
+        env:
+          APP_VERSION_NAME: ${{ steps.ver.outputs.version }}
+          APP_VERSION_CODE: ${{ steps.ver.outputs.code }}
+          ANDROID_KEYSTORE_PATH: ${{ steps.ks.outputs.path }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease
+
+      - name: Rename APK asset
+        shell: bash
+        run: |
+          SRC="android/app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$SRC" ]; then
+            SRC="android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          fi
+          cp "$SRC" "homestay-inventory-${{ steps.ver.outputs.tag }}.apk"
+          ls -lh "homestay-inventory-${{ steps.ver.outputs.tag }}.apk"
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: homestay-inventory-${{ steps.ver.outputs.tag }}-apk
+          path: homestay-inventory-${{ steps.ver.outputs.tag }}.apk
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: 民宿物资盘点助手 ${{ steps.ver.outputs.tag }}
+          generate_release_notes: true
+          files: homestay-inventory-${{ steps.ver.outputs.tag }}.apk
