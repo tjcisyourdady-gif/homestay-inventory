@@ -12,6 +12,7 @@ import {
   TriangleAlert,
   X,
 } from 'lucide-react';
+import type { ActionResult, TransferAction } from '../store/useInventoryStore';
 import {
   CATEGORY_LABELS,
   type ComputedItemStats,
@@ -40,25 +41,38 @@ interface InventoryTabProps {
   }) => void;
   onUpdateItem: (itemId: string, patch: Partial<Omit<InventoryItem, 'id' | 'workspace_id'>>, note?: string) => void;
   onDeleteItem: (itemId: string) => void;
-  onTransfer: (
-    itemId: string,
-    action: 'restock' | 'send_wash' | 'return_wash' | 'damage_from_clean' | 'damage_from_dirty' | 'mark_dirty',
-    qty: number,
-    note?: string
-  ) => void;
+  onTransfer: (itemId: string, action: TransferAction, qty: number, note?: string) => ActionResult;
   onOpenRoom: (roomId: string) => void;
+  onToast: (msg: string) => void;
 }
 
-type TransferAction = 'restock' | 'send_wash' | 'return_wash' | 'damage_from_clean' | 'damage_from_dirty' | 'mark_dirty';
-
-const TRANSFER_LABELS: Record<TransferAction, { title: string; desc: string; color: string }> = {
-  restock: { title: '采购/补充入库', desc: '增加布草间干净可用库存', color: 'bg-emerald-600' },
-  send_wash: { title: '送洗登记', desc: '从待洗转入送洗中（洗涤厂交接）', color: 'bg-indigo-600' },
-  return_wash: { title: '洗净入库', desc: '洗涤厂送回，从送洗中转入干净可用', color: 'bg-teal-700' },
-  mark_dirty: { title: '登记脏布草', desc: '从干净转入待洗（或新增待洗）', color: 'bg-amber-600' },
-  damage_from_clean: { title: '干净库存报损', desc: '扣减干净库存并计入报损累计', color: 'bg-rose-600' },
-  damage_from_dirty: { title: '待洗布草报损', desc: '发现无法洗净/破损，从待洗转报损', color: 'bg-rose-600' },
+const TRANSFER_META: Record<TransferAction, { title: string; desc: string; color: string }> = {
+  restock: { title: '采购/补充入库', desc: '增加仓库可用库存（在册总数同步增加）', color: 'bg-emerald-600' },
+  send_wash_from_dirty: { title: '送洗登记', desc: '从「待洗」转入「送洗中」，在册总数保持不变', color: 'bg-indigo-600' },
+  send_wash_from_clean: { title: '送洗登记', desc: '从「干净」转入「送洗中」（如重洗/新布草下水）', color: 'bg-indigo-600' },
+  return_wash: { title: '洗净入库', desc: '洗涤厂送回，从「送洗中」转回「干净可用」', color: 'bg-teal-700' },
+  mark_dirty: { title: '登记脏布草', desc: '从「干净」转入「待洗」', color: 'bg-amber-600' },
+  damage_from_clean: { title: '报损登记', desc: '扣减可用库存并计入报损累计', color: 'bg-rose-600' },
+  damage_from_dirty: { title: '报损登记', desc: '从「待洗」扣减并计入报损累计', color: 'bg-rose-600' },
+  damage_from_washing: { title: '报损登记', desc: '洗涤损耗/洗坏，从「送洗中」转入报损累计', color: 'bg-rose-600' },
 };
+
+function getTransferMaxQty(item: InventoryItem, action: TransferAction): number | null {
+  switch (action) {
+    case 'restock':
+      return null; // 采购入库无上限
+    case 'send_wash_from_dirty':
+    case 'damage_from_dirty':
+      return item.dirty_qty;
+    case 'send_wash_from_clean':
+    case 'damage_from_clean':
+    case 'mark_dirty':
+      return item.clean_qty;
+    case 'return_wash':
+    case 'damage_from_washing':
+      return item.washing_qty;
+  }
+}
 
 export function InventoryTab({
   items,
@@ -70,13 +84,14 @@ export function InventoryTab({
   onDeleteItem,
   onTransfer,
   onOpenRoom,
+  onToast,
 }: InventoryTabProps) {
   const [search, setSearch] = useState('');
   const [category, setCategory] = useState<'all' | ItemCategory>('all');
   const [expandedId, setExpandedId] = useState<string | null>(null);
 
   const [transferModal, setTransferModal] = useState<{ item: InventoryItem; action: TransferAction } | null>(null);
-  const [transferQty, setTransferQty] = useState('2');
+  const [transferQty, setTransferQty] = useState('1');
   const [transferNote, setTransferNote] = useState('');
 
   const [editorModal, setEditorModal] = useState<{ mode: 'create' | 'edit'; item?: InventoryItem } | null>(null);
@@ -123,8 +138,8 @@ export function InventoryTab({
       category: item.category,
       unit: item.unit,
       clean_qty: String(item.clean_qty),
-      dirty_qty: String(item.dirty_qty),
-      washing_qty: String(item.washing_qty),
+      dirty_qty: String(item.category === 'linen' ? item.dirty_qty : 0),
+      washing_qty: String(item.category === 'linen' ? item.washing_qty : 0),
       damaged_qty: String(item.damaged_qty),
       min_stock: String(item.min_stock),
       track_in_rooms: item.track_in_rooms,
@@ -135,13 +150,14 @@ export function InventoryTab({
 
   const handleSaveForm = () => {
     if (!form.name.trim()) return;
+    const isLinen = form.category === 'linen';
     const payload = {
       name: form.name.trim(),
       category: form.category,
       unit: form.unit.trim() || '件',
       clean_qty: Math.max(0, parseInt(form.clean_qty, 10) || 0),
-      dirty_qty: Math.max(0, parseInt(form.dirty_qty, 10) || 0),
-      washing_qty: Math.max(0, parseInt(form.washing_qty, 10) || 0),
+      dirty_qty: isLinen ? Math.max(0, parseInt(form.dirty_qty, 10) || 0) : 0,
+      washing_qty: isLinen ? Math.max(0, parseInt(form.washing_qty, 10) || 0) : 0,
       damaged_qty: Math.max(0, parseInt(form.damaged_qty, 10) || 0),
       min_stock: Math.max(0, parseInt(form.min_stock, 10) || 0),
       track_in_rooms: form.track_in_rooms,
@@ -156,23 +172,62 @@ export function InventoryTab({
     setEditorModal(null);
   };
 
-  const openTransfer = (item: InventoryItem, action: TransferAction) => {
-    let defaultQty = 2;
-    if (action === 'send_wash' && item.dirty_qty > 0) defaultQty = item.dirty_qty;
-    if (action === 'return_wash' && item.washing_qty > 0) defaultQty = item.washing_qty;
-    if (action === 'restock') defaultQty = 10;
-    if (action === 'damage_from_clean' || action === 'damage_from_dirty') defaultQty = 1;
+  const selectTransferAction = (item: InventoryItem, action: TransferAction) => {
+    const maxQty = getTransferMaxQty(item, action);
+    let defaultQty = 1;
+    if (action === 'restock') {
+      defaultQty = 10;
+    } else if (action === 'send_wash_from_dirty' || action === 'return_wash') {
+      defaultQty = maxQty && maxQty > 0 ? maxQty : 0;
+    } else if (maxQty !== null) {
+      defaultQty = maxQty > 0 ? 1 : 0;
+    }
     setTransferQty(String(defaultQty));
-    setTransferNote('');
     setTransferModal({ item, action });
   };
 
+  const openTransfer = (item: InventoryItem, kind: 'restock' | 'send_wash' | 'return_wash' | 'damage') => {
+    setTransferNote('');
+    if (kind === 'restock') {
+      selectTransferAction(item, 'restock');
+      return;
+    }
+    if (kind === 'send_wash') {
+      const action: TransferAction = item.dirty_qty > 0 ? 'send_wash_from_dirty' : 'send_wash_from_clean';
+      selectTransferAction(item, action);
+      return;
+    }
+    if (kind === 'return_wash') {
+      if (item.washing_qty <= 0) {
+        onToast(`「${item.name}」当前没有送洗中的数量，无需洗回`);
+        return;
+      }
+      selectTransferAction(item, 'return_wash');
+      return;
+    }
+    // damage
+    if (item.category === 'linen') {
+      const action: TransferAction =
+        item.dirty_qty > 0 ? 'damage_from_dirty' : item.clean_qty > 0 ? 'damage_from_clean' : 'damage_from_washing';
+      selectTransferAction(item, action);
+    } else {
+      selectTransferAction(item, 'damage_from_clean');
+    }
+  };
+
+  const modalMaxQty = transferModal ? getTransferMaxQty(transferModal.item, transferModal.action) : null;
+  const parsedQty = parseInt(transferQty, 10) || 0;
+  const isOverLimit = modalMaxQty !== null && parsedQty > modalMaxQty;
+  const isSourceEmpty = modalMaxQty !== null && modalMaxQty <= 0;
+  const canSubmitTransfer = parsedQty > 0 && !isOverLimit && !isSourceEmpty;
+
   const handleConfirmTransfer = () => {
-    if (!transferModal) return;
-    const qty = parseInt(transferQty, 10) || 0;
-    if (qty <= 0) return;
-    onTransfer(transferModal.item.id, transferModal.action, qty, transferNote.trim());
-    setTransferModal(null);
+    if (!transferModal || !canSubmitTransfer) return;
+    const res = onTransfer(transferModal.item.id, transferModal.action, parsedQty, transferNote.trim());
+    onToast(res.message);
+    if (res.ok) {
+      setTransferModal(null);
+    }
   };
 
   return (
@@ -230,6 +285,7 @@ export function InventoryTab({
         <div className="space-y-3">
           {filtered.map((item) => {
             const stats = getItemStats(item.id);
+            const isLinen = item.category === 'linen';
             const isExpanded = expandedId === item.id;
             const itemRoomStocks = roomStocks
               .filter((s) => s.item_id === item.id && (s.current_qty > 0 || s.standard_qty > 0))
@@ -271,29 +327,48 @@ export function InventoryTab({
                   </div>
                 </div>
 
-                {/* Status Pills */}
-                <div className="mt-3 grid grid-cols-5 gap-1.5 text-center">
-                  <div className="rounded-xl bg-emerald-50 py-1.5">
-                    <p className="text-[10px] text-emerald-700">干净</p>
-                    <p className="text-sm font-bold text-emerald-900">{item.clean_qty}</p>
+                {/* Status Pills: Linen has 5 states; Consumables/Equipment only show 3 states */}
+                {isLinen ? (
+                  <div className="mt-3 grid grid-cols-5 gap-1.5 text-center">
+                    <div className="rounded-xl bg-emerald-50 py-1.5">
+                      <p className="text-[10px] text-emerald-700">干净</p>
+                      <p className="text-sm font-bold text-emerald-900">{item.clean_qty}</p>
+                    </div>
+                    <div className="rounded-xl bg-blue-50 py-1.5">
+                      <p className="text-[10px] text-blue-700">客房在用</p>
+                      <p className="text-sm font-bold text-blue-900">{stats.inRoomQty}</p>
+                    </div>
+                    <div className="rounded-xl bg-amber-50 py-1.5">
+                      <p className="text-[10px] text-amber-700">待洗</p>
+                      <p className="text-sm font-bold text-amber-900">{item.dirty_qty}</p>
+                    </div>
+                    <div className="rounded-xl bg-indigo-50 py-1.5">
+                      <p className="text-[10px] text-indigo-700">送洗中</p>
+                      <p className="text-sm font-bold text-indigo-900">{item.washing_qty}</p>
+                    </div>
+                    <div className="rounded-xl bg-rose-50 py-1.5">
+                      <p className="text-[10px] text-rose-700">报损</p>
+                      <p className="text-sm font-bold text-rose-900">{item.damaged_qty}</p>
+                    </div>
                   </div>
-                  <div className="rounded-xl bg-blue-50 py-1.5">
-                    <p className="text-[10px] text-blue-700">客房在用</p>
-                    <p className="text-sm font-bold text-blue-900">{stats.inRoomQty}</p>
+                ) : (
+                  <div className="mt-3 grid grid-cols-3 gap-2 text-center">
+                    <div className="rounded-xl bg-emerald-50 py-1.5">
+                      <p className="text-[10px] text-emerald-700">仓库可用</p>
+                      <p className="text-sm font-bold text-emerald-900">{item.clean_qty}</p>
+                    </div>
+                    <div className="rounded-xl bg-blue-50 py-1.5">
+                      <p className="text-[10px] text-blue-700">客房在用</p>
+                      <p className="text-sm font-bold text-blue-900">{stats.inRoomQty}</p>
+                    </div>
+                    <div className="rounded-xl bg-rose-50 py-1.5">
+                      <p className="text-[10px] text-rose-700">
+                        {item.category === 'equipment' ? '损坏报废' : '损耗报废'}
+                      </p>
+                      <p className="text-sm font-bold text-rose-900">{item.damaged_qty}</p>
+                    </div>
                   </div>
-                  <div className="rounded-xl bg-amber-50 py-1.5">
-                    <p className="text-[10px] text-amber-700">待洗</p>
-                    <p className="text-sm font-bold text-amber-900">{item.dirty_qty}</p>
-                  </div>
-                  <div className="rounded-xl bg-indigo-50 py-1.5">
-                    <p className="text-[10px] text-indigo-700">送洗中</p>
-                    <p className="text-sm font-bold text-indigo-900">{item.washing_qty}</p>
-                  </div>
-                  <div className="rounded-xl bg-rose-50 py-1.5">
-                    <p className="text-[10px] text-rose-700">报损</p>
-                    <p className="text-sm font-bold text-rose-900">{item.damaged_qty}</p>
-                  </div>
-                </div>
+                )}
 
                 {/* Quick Status Actions */}
                 <div className="mt-3 flex flex-wrap items-center gap-1.5">
@@ -305,12 +380,13 @@ export function InventoryTab({
                     <PackagePlus className="h-3.5 w-3.5" />
                     入库
                   </button>
-                  {item.category === 'linen' && (
+                  {isLinen && (
                     <>
                       <button
                         type="button"
                         onClick={() => openTransfer(item, 'send_wash')}
-                        className="flex items-center gap-1 rounded-lg bg-indigo-50 px-2.5 py-1.5 text-xs font-semibold text-indigo-800 active:bg-indigo-100"
+                        disabled={item.dirty_qty === 0 && item.clean_qty === 0}
+                        className="flex items-center gap-1 rounded-lg bg-indigo-50 px-2.5 py-1.5 text-xs font-semibold text-indigo-800 active:bg-indigo-100 disabled:opacity-40"
                       >
                         <Droplets className="h-3.5 w-3.5" />
                         送洗
@@ -318,7 +394,8 @@ export function InventoryTab({
                       <button
                         type="button"
                         onClick={() => openTransfer(item, 'return_wash')}
-                        className="flex items-center gap-1 rounded-lg bg-teal-50 px-2.5 py-1.5 text-xs font-semibold text-teal-800 active:bg-teal-100"
+                        disabled={item.washing_qty === 0}
+                        className="flex items-center gap-1 rounded-lg bg-teal-50 px-2.5 py-1.5 text-xs font-semibold text-teal-800 active:bg-teal-100 disabled:opacity-40"
                       >
                         <Sparkles className="h-3.5 w-3.5" />
                         洗回
@@ -327,8 +404,9 @@ export function InventoryTab({
                   )}
                   <button
                     type="button"
-                    onClick={() => openTransfer(item, item.dirty_qty > 0 ? 'damage_from_dirty' : 'damage_from_clean')}
-                    className="flex items-center gap-1 rounded-lg bg-rose-50 px-2.5 py-1.5 text-xs font-semibold text-rose-700 active:bg-rose-100"
+                    onClick={() => openTransfer(item, 'damage')}
+                    disabled={item.clean_qty === 0 && (!isLinen || (item.dirty_qty === 0 && item.washing_qty === 0))}
+                    className="flex items-center gap-1 rounded-lg bg-rose-50 px-2.5 py-1.5 text-xs font-semibold text-rose-700 active:bg-rose-100 disabled:opacity-40"
                   >
                     <TriangleAlert className="h-3.5 w-3.5" />
                     报损
@@ -401,76 +479,161 @@ export function InventoryTab({
             <div className="flex items-start justify-between">
               <div>
                 <h3 className="text-base font-bold text-slate-900">
-                  {transferModal.item.name} · {TRANSFER_LABELS[transferModal.action].title}
+                  {transferModal.item.name} · {TRANSFER_META[transferModal.action].title}
                 </h3>
-                <p className="mt-0.5 text-xs text-slate-500">{TRANSFER_LABELS[transferModal.action].desc}</p>
+                <p className="mt-0.5 text-xs text-slate-500">{TRANSFER_META[transferModal.action].desc}</p>
               </div>
               <button type="button" onClick={() => setTransferModal(null)} className="p-1 text-slate-400">
                 <X className="h-5 w-5" />
               </button>
             </div>
 
-            {transferModal.action.startsWith('damage') && (
-              <div className="mt-3 flex gap-2">
+            {/* Source Selector for Send Wash (Dirty or Clean) */}
+            {(transferModal.action === 'send_wash_from_dirty' ||
+              transferModal.action === 'send_wash_from_clean') && (
+              <div className="mt-3 grid grid-cols-2 gap-2">
                 <button
                   type="button"
-                  onClick={() => setTransferModal({ ...transferModal, action: 'damage_from_clean' })}
-                  className={`flex-1 rounded-xl border py-2 text-xs font-semibold ${
-                    transferModal.action === 'damage_from_clean'
-                      ? 'border-rose-600 bg-rose-50 text-rose-700'
+                  onClick={() => selectTransferAction(transferModal.item, 'send_wash_from_dirty')}
+                  className={`rounded-xl border py-2 text-xs font-semibold ${
+                    transferModal.action === 'send_wash_from_dirty'
+                      ? 'border-indigo-600 bg-indigo-50 text-indigo-800'
                       : 'border-slate-200 text-slate-600'
                   }`}
                 >
-                  从干净报损 ({transferModal.item.clean_qty})
+                  从待洗送洗 ({transferModal.item.dirty_qty})
                 </button>
                 <button
                   type="button"
-                  onClick={() => setTransferModal({ ...transferModal, action: 'damage_from_dirty' })}
-                  className={`flex-1 rounded-xl border py-2 text-xs font-semibold ${
+                  onClick={() => selectTransferAction(transferModal.item, 'send_wash_from_clean')}
+                  className={`rounded-xl border py-2 text-xs font-semibold ${
+                    transferModal.action === 'send_wash_from_clean'
+                      ? 'border-indigo-600 bg-indigo-50 text-indigo-800'
+                      : 'border-slate-200 text-slate-600'
+                  }`}
+                >
+                  从干净送洗 ({transferModal.item.clean_qty})
+                </button>
+              </div>
+            )}
+
+            {/* Source Selector for Damage (Linen has 3 sources; non-linen only has clean) */}
+            {transferModal.action.startsWith('damage_') && transferModal.item.category === 'linen' && (
+              <div className="mt-3 grid grid-cols-3 gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => selectTransferAction(transferModal.item, 'damage_from_dirty')}
+                  className={`rounded-xl border py-2 text-xs font-semibold ${
                     transferModal.action === 'damage_from_dirty'
                       ? 'border-rose-600 bg-rose-50 text-rose-700'
                       : 'border-slate-200 text-slate-600'
                   }`}
                 >
-                  从待洗报损 ({transferModal.item.dirty_qty})
+                  待洗 ({transferModal.item.dirty_qty})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => selectTransferAction(transferModal.item, 'damage_from_clean')}
+                  className={`rounded-xl border py-2 text-xs font-semibold ${
+                    transferModal.action === 'damage_from_clean'
+                      ? 'border-rose-600 bg-rose-50 text-rose-700'
+                      : 'border-slate-200 text-slate-600'
+                  }`}
+                >
+                  干净 ({transferModal.item.clean_qty})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => selectTransferAction(transferModal.item, 'damage_from_washing')}
+                  className={`rounded-xl border py-2 text-xs font-semibold ${
+                    transferModal.action === 'damage_from_washing'
+                      ? 'border-rose-600 bg-rose-50 text-rose-700'
+                      : 'border-slate-200 text-slate-600'
+                  }`}
+                >
+                  送洗中 ({transferModal.item.washing_qty})
                 </button>
               </div>
             )}
 
             <div className="mt-4">
-              <label className="text-xs font-semibold text-slate-600">数量（{transferModal.item.unit}）</label>
+              <div className="flex items-center justify-between">
+                <label className="text-xs font-semibold text-slate-600">
+                  数量（{transferModal.item.unit}）
+                  {modalMaxQty !== null && (
+                    <span className="ml-1.5 font-normal text-slate-400">
+                      上限 {modalMaxQty} {transferModal.item.unit}
+                    </span>
+                  )}
+                </label>
+                {modalMaxQty !== null && modalMaxQty > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setTransferQty(String(modalMaxQty))}
+                    className="rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-teal-700 active:bg-slate-200"
+                  >
+                    全部 ({modalMaxQty})
+                  </button>
+                )}
+              </div>
+
               <div className="mt-1.5 flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => setTransferQty(String(Math.max(1, (parseInt(transferQty, 10) || 1) - 1)))}
-                  className="flex h-11 w-12 items-center justify-center rounded-xl border border-slate-200 text-lg font-bold active:bg-slate-100"
+                  disabled={parsedQty <= 1 || isSourceEmpty}
+                  onClick={() => setTransferQty(String(Math.max(1, parsedQty - 1)))}
+                  className="flex h-11 w-12 items-center justify-center rounded-xl border border-slate-200 text-lg font-bold active:bg-slate-100 disabled:opacity-40"
                 >
                   -
                 </button>
                 <input
                   type="number"
-                  min={1}
+                  min={isSourceEmpty ? 0 : 1}
+                  max={modalMaxQty ?? undefined}
                   value={transferQty}
                   onChange={(e) => setTransferQty(e.target.value)}
-                  className="h-11 flex-1 rounded-xl border border-slate-200 text-center text-lg font-bold outline-none focus:border-teal-600"
+                  className={`h-11 flex-1 rounded-xl border text-center text-lg font-bold outline-none ${
+                    isOverLimit || isSourceEmpty
+                      ? 'border-rose-400 bg-rose-50 text-rose-700'
+                      : 'border-slate-200 focus:border-teal-600'
+                  }`}
                 />
                 <button
                   type="button"
-                  onClick={() => setTransferQty(String((parseInt(transferQty, 10) || 0) + 1))}
-                  className="flex h-11 w-12 items-center justify-center rounded-xl border border-slate-200 text-lg font-bold active:bg-slate-100"
+                  disabled={isSourceEmpty || (modalMaxQty !== null && parsedQty >= modalMaxQty)}
+                  onClick={() => {
+                    const next = parsedQty + 1;
+                    setTransferQty(String(modalMaxQty !== null ? Math.min(modalMaxQty, next) : next));
+                  }}
+                  className="flex h-11 w-12 items-center justify-center rounded-xl border border-slate-200 text-lg font-bold active:bg-slate-100 disabled:opacity-40"
                 >
                   +
                 </button>
               </div>
+
+              {isSourceEmpty && (
+                <p className="mt-1.5 text-xs font-medium text-rose-600">
+                  当前所选来源库存为 0，无法操作（可切换其他来源或先入库/退房收脏）
+                </p>
+              )}
+              {!isSourceEmpty && isOverLimit && (
+                <p className="mt-1.5 text-xs font-medium text-rose-600">
+                  超出当前来源库存上限（最多 {modalMaxQty} {transferModal.item.unit}）
+                </p>
+              )}
             </div>
 
             <div className="mt-3">
-              <label className="text-xs font-semibold text-slate-600">备注（可选，如洗涤厂/破损原因）</label>
+              <label className="text-xs font-semibold text-slate-600">备注（可选）</label>
               <input
                 type="text"
                 value={transferNote}
                 onChange={(e) => setTransferNote(e.target.value)}
-                placeholder="例如：送顺丰布草洗涤 / 红酒污渍无法洗净"
+                placeholder={
+                  transferModal.item.category === 'linen'
+                    ? '例如：送顺丰布草洗涤 / 红酒污渍无法洗净'
+                    : '例如：采购补货 / 漏液破损'
+                }
                 className="mt-1.5 w-full rounded-xl border border-slate-200 px-3 py-2.5 text-sm outline-none focus:border-teal-600"
               />
             </div>
@@ -485,8 +648,11 @@ export function InventoryTab({
               </button>
               <button
                 type="button"
+                disabled={!canSubmitTransfer}
                 onClick={handleConfirmTransfer}
-                className={`flex-1 rounded-xl py-2.5 text-sm font-semibold text-white ${TRANSFER_LABELS[transferModal.action].color}`}
+                className={`flex-1 rounded-xl py-2.5 text-sm font-semibold text-white disabled:opacity-40 ${
+                  TRANSFER_META[transferModal.action].color
+                }`}
               >
                 确认登记
               </button>
@@ -516,7 +682,7 @@ export function InventoryTab({
                     type="text"
                     value={form.name}
                     onChange={(e) => setForm({ ...form, name: e.target.value })}
-                    placeholder="如：浴巾、洗发水"
+                    placeholder="如：浴巾、矿泉水、吹风机"
                     className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm outline-none focus:border-teal-600"
                   />
                 </div>
@@ -526,7 +692,7 @@ export function InventoryTab({
                     type="text"
                     value={form.unit}
                     onChange={(e) => setForm({ ...form, unit: e.target.value })}
-                    placeholder="条/套"
+                    placeholder="条/瓶"
                     className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm outline-none focus:border-teal-600"
                   />
                 </div>
@@ -539,7 +705,14 @@ export function InventoryTab({
                     <button
                       key={cat}
                       type="button"
-                      onClick={() => setForm({ ...form, category: cat })}
+                      onClick={() =>
+                        setForm({
+                          ...form,
+                          category: cat,
+                          dirty_qty: cat === 'linen' ? form.dirty_qty : '0',
+                          washing_qty: cat === 'linen' ? form.washing_qty : '0',
+                        })
+                      }
                       className={`rounded-xl border py-2 text-xs font-semibold ${
                         form.category === cat
                           ? 'border-teal-600 bg-teal-50 text-teal-800'
@@ -554,7 +727,9 @@ export function InventoryTab({
 
               <div className="grid grid-cols-2 gap-2.5">
                 <div>
-                  <label className="text-xs font-semibold text-emerald-700">干净库存</label>
+                  <label className="text-xs font-semibold text-emerald-700">
+                    {form.category === 'linen' ? '干净库存' : '仓库可用库存'}
+                  </label>
                   <input
                     type="number"
                     min={0}
@@ -573,26 +748,32 @@ export function InventoryTab({
                     className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm outline-none focus:border-teal-600"
                   />
                 </div>
-                <div>
-                  <label className="text-xs font-semibold text-amber-700">待洗数量</label>
-                  <input
-                    type="number"
-                    min={0}
-                    value={form.dirty_qty}
-                    onChange={(e) => setForm({ ...form, dirty_qty: e.target.value })}
-                    className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm outline-none focus:border-teal-600"
-                  />
-                </div>
-                <div>
-                  <label className="text-xs font-semibold text-indigo-700">送洗中数量</label>
-                  <input
-                    type="number"
-                    min={0}
-                    value={form.washing_qty}
-                    onChange={(e) => setForm({ ...form, washing_qty: e.target.value })}
-                    className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm outline-none focus:border-teal-600"
-                  />
-                </div>
+
+                {form.category === 'linen' && (
+                  <>
+                    <div>
+                      <label className="text-xs font-semibold text-amber-700">待洗数量</label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={form.dirty_qty}
+                        onChange={(e) => setForm({ ...form, dirty_qty: e.target.value })}
+                        className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm outline-none focus:border-teal-600"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-xs font-semibold text-indigo-700">送洗中数量</label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={form.washing_qty}
+                        onChange={(e) => setForm({ ...form, washing_qty: e.target.value })}
+                        className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm outline-none focus:border-teal-600"
+                      />
+                    </div>
+                  </>
+                )}
+
                 <div className="col-span-2">
                   <label className="text-xs font-semibold text-slate-600">破损/报废累计</label>
                   <input

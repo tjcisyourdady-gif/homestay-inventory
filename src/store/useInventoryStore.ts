@@ -26,6 +26,21 @@ import type {
   SyncStatus,
 } from '../types';
 
+export type TransferAction =
+  | 'restock'
+  | 'send_wash_from_dirty'
+  | 'send_wash_from_clean'
+  | 'return_wash'
+  | 'damage_from_clean'
+  | 'damage_from_dirty'
+  | 'damage_from_washing'
+  | 'mark_dirty';
+
+export interface ActionResult {
+  ok: boolean;
+  message: string;
+}
+
 const SETTINGS_KEY = 'homestay_inventory_settings_v1';
 const DATA_KEY_PREFIX = 'homestay_inventory_data_v1_';
 const QUEUE_KEY_PREFIX = 'homestay_inventory_queue_v1_';
@@ -366,6 +381,8 @@ export function useInventoryStore() {
         id: uid('item'),
         workspace_id: settingsRef.current.workspaceId,
         ...input,
+        dirty_qty: input.category === 'linen' ? input.dirty_qty : 0,
+        washing_qty: input.category === 'linen' ? input.washing_qty : 0,
         updated_at: now,
       };
       const log = createLog('restock', item.name, `新增物资，初始干净库存 +${item.clean_qty}${item.unit}`, {
@@ -391,9 +408,12 @@ export function useInventoryStore() {
     (itemId: string, patch: Partial<Omit<InventoryItem, 'id' | 'workspace_id'>>, note = '') => {
       const existing = dataRef.current.items.find((i) => i.id === itemId);
       if (!existing) return;
+      const nextCategory = patch.category ?? existing.category;
       const updated: InventoryItem = {
         ...existing,
         ...patch,
+        dirty_qty: nextCategory === 'linen' ? (patch.dirty_qty ?? existing.dirty_qty) : 0,
+        washing_qty: nextCategory === 'linen' ? (patch.washing_qty ?? existing.washing_qty) : 0,
         updated_at: new Date().toISOString(),
       };
 
@@ -454,14 +474,10 @@ export function useInventoryStore() {
   );
 
   const transferItemStatus = useCallback(
-    (
-      itemId: string,
-      action: 'restock' | 'send_wash' | 'return_wash' | 'damage_from_clean' | 'damage_from_dirty' | 'mark_dirty',
-      qty: number,
-      note = ''
-    ) => {
+    (itemId: string, action: TransferAction, qty: number, note = ''): ActionResult => {
       const item = dataRef.current.items.find((i) => i.id === itemId);
-      if (!item || qty <= 0) return;
+      if (!item) return { ok: false, message: '未找到该物资' };
+      if (!Number.isInteger(qty) || qty <= 0) return { ok: false, message: '请输入大于 0 的整数数量' };
 
       const updated: InventoryItem = { ...item, updated_at: new Date().toISOString() };
       let logAction: LogAction = 'manual_edit';
@@ -471,46 +487,94 @@ export function useInventoryStore() {
         case 'restock':
           updated.clean_qty += qty;
           logAction = 'restock';
-          summary = `采购/补充入库：干净 +${qty}${item.unit}`;
+          summary = `采购/补充入库：可用库存 +${qty}${item.unit}`;
           break;
         case 'mark_dirty': {
-          const moved = Math.min(qty, updated.clean_qty);
-          updated.clean_qty -= moved;
+          if (item.category !== 'linen') {
+            return { ok: false, message: '仅布草类物资支持待洗状态' };
+          }
+          if (qty > updated.clean_qty) {
+            return { ok: false, message: `干净库存不足，最多可转待洗 ${updated.clean_qty}${item.unit}` };
+          }
+          updated.clean_qty -= qty;
           updated.dirty_qty += qty;
           logAction = 'checkout_dirty';
-          summary = moved === qty ? `干净 -${qty} → 待洗 +${qty}${item.unit}` : `待洗 +${qty}${item.unit}`;
+          summary = `干净 -${qty} → 待洗 +${qty}${item.unit}`;
           break;
         }
-        case 'send_wash': {
-          const moved = Math.min(qty, updated.dirty_qty);
-          updated.dirty_qty -= moved;
+        case 'send_wash_from_dirty': {
+          if (item.category !== 'linen') {
+            return { ok: false, message: '仅布草类物资支持送洗' };
+          }
+          if (qty > updated.dirty_qty) {
+            return { ok: false, message: `待洗库存不足，最多可从待洗送洗 ${updated.dirty_qty}${item.unit}` };
+          }
+          updated.dirty_qty -= qty;
           updated.washing_qty += qty;
           logAction = 'send_wash';
-          summary = `送洗登记：待洗 -${moved} → 送洗中 +${qty}${item.unit}`;
+          summary = `送洗登记：待洗 -${qty} → 送洗中 +${qty}${item.unit}`;
+          break;
+        }
+        case 'send_wash_from_clean': {
+          if (item.category !== 'linen') {
+            return { ok: false, message: '仅布草类物资支持送洗' };
+          }
+          if (qty > updated.clean_qty) {
+            return { ok: false, message: `干净库存不足，最多可从干净送洗 ${updated.clean_qty}${item.unit}` };
+          }
+          updated.clean_qty -= qty;
+          updated.washing_qty += qty;
+          logAction = 'send_wash';
+          summary = `送洗登记：干净 -${qty} → 送洗中 +${qty}${item.unit}`;
           break;
         }
         case 'return_wash': {
-          const moved = Math.min(qty, updated.washing_qty);
-          updated.washing_qty -= moved;
+          if (item.category !== 'linen') {
+            return { ok: false, message: '仅布草类物资支持洗回入库' };
+          }
+          if (qty > updated.washing_qty) {
+            return { ok: false, message: `送洗中仅剩 ${updated.washing_qty}${item.unit}，不能超额洗回` };
+          }
+          updated.washing_qty -= qty;
           updated.clean_qty += qty;
           logAction = 'return_wash';
-          summary = `洗净入库：送洗中 -${moved} → 干净 +${qty}${item.unit}`;
+          summary = `洗净入库：送洗中 -${qty} → 干净 +${qty}${item.unit}`;
           break;
         }
         case 'damage_from_clean': {
-          const moved = Math.min(qty, updated.clean_qty);
-          updated.clean_qty -= moved;
+          if (qty > updated.clean_qty) {
+            return { ok: false, message: `可用库存不足，最多可报损 ${updated.clean_qty}${item.unit}` };
+          }
+          updated.clean_qty -= qty;
           updated.damaged_qty += qty;
           logAction = 'damage';
-          summary = `报损：干净 -${moved} → 报废 +${qty}${item.unit}`;
+          summary = `报损：可用库存 -${qty} → 报废 +${qty}${item.unit}`;
           break;
         }
         case 'damage_from_dirty': {
-          const moved = Math.min(qty, updated.dirty_qty);
-          updated.dirty_qty -= moved;
+          if (item.category !== 'linen') {
+            return { ok: false, message: '仅布草类物资有待洗库存' };
+          }
+          if (qty > updated.dirty_qty) {
+            return { ok: false, message: `待洗库存不足，最多可报损 ${updated.dirty_qty}${item.unit}` };
+          }
+          updated.dirty_qty -= qty;
           updated.damaged_qty += qty;
           logAction = 'damage';
-          summary = `报损：待洗 -${moved} → 报废 +${qty}${item.unit}`;
+          summary = `报损：待洗 -${qty} → 报废 +${qty}${item.unit}`;
+          break;
+        }
+        case 'damage_from_washing': {
+          if (item.category !== 'linen') {
+            return { ok: false, message: '仅布草类物资有送洗中库存' };
+          }
+          if (qty > updated.washing_qty) {
+            return { ok: false, message: `送洗中库存不足，最多可报损 ${updated.washing_qty}${item.unit}` };
+          }
+          updated.washing_qty -= qty;
+          updated.damaged_qty += qty;
+          logAction = 'damage';
+          summary = `报损：送洗中 -${qty} → 报废 +${qty}${item.unit}`;
           break;
         }
       }
@@ -525,6 +589,7 @@ export function useInventoryStore() {
         { table: 'homestay_items', op: 'upsert', payload: updated as unknown as Record<string, unknown> },
         { table: 'homestay_logs', op: 'upsert', payload: log as unknown as Record<string, unknown> },
       ]);
+      return { ok: true, message: summary };
     },
     [createLog, enqueueMutations]
   );
@@ -648,10 +713,10 @@ export function useInventoryStore() {
       patch: { current_qty?: number; standard_qty?: number; condition?: RoomStockCondition },
       syncMode: 'none' | 'from_clean' | 'to_dirty' | 'to_damaged' = 'none',
       note = ''
-    ) => {
+    ): ActionResult => {
       const room = dataRef.current.rooms.find((r) => r.id === roomId);
       const item = dataRef.current.items.find((i) => i.id === itemId);
-      if (!room || !item) return;
+      if (!room || !item) return { ok: false, message: '未找到房间或物资' };
 
       const stockId = `${roomId}__${itemId}`;
       const existing = dataRef.current.roomStocks.find((s) => s.id === stockId);
@@ -660,6 +725,13 @@ export function useInventoryStore() {
       const oldQty = existing?.current_qty ?? 0;
       const newQty = Math.max(0, patch.current_qty ?? oldQty);
       const delta = newQty - oldQty;
+
+      if (delta > 0 && syncMode === 'from_clean' && delta > item.clean_qty) {
+        return {
+          ok: false,
+          message: `仓库「${item.name}」可用库存不足（仅剩 ${item.clean_qty}${item.unit}），请先入库或洗回`,
+        };
+      }
 
       const updatedStock: RoomStock = {
         id: stockId,
@@ -679,15 +751,20 @@ export function useInventoryStore() {
         updatedItem = { ...item, updated_at: now };
         if (syncMode === 'from_clean') {
           if (delta > 0) {
-            updatedItem.clean_qty = Math.max(0, updatedItem.clean_qty - delta);
-            summary = `${room.room_number}房补货 +${delta}${item.unit}（干净库存 -${delta}）`;
+            updatedItem.clean_qty -= delta;
+            summary = `${room.room_number}房补货 +${delta}${item.unit}（仓库可用 -${delta}）`;
           } else {
             updatedItem.clean_qty += Math.abs(delta);
-            summary = `${room.room_number}房退回 ${Math.abs(delta)}${item.unit}（干净库存 +${Math.abs(delta)}）`;
+            summary = `${room.room_number}房退回 ${Math.abs(delta)}${item.unit}（仓库可用 +${Math.abs(delta)}）`;
           }
         } else if (syncMode === 'to_dirty' && delta < 0) {
-          updatedItem.dirty_qty += Math.abs(delta);
-          summary = `${room.room_number}房收脏 ${Math.abs(delta)}${item.unit}（待洗 +${Math.abs(delta)}）`;
+          if (item.category === 'linen') {
+            updatedItem.dirty_qty += Math.abs(delta);
+            summary = `${room.room_number}房收脏 ${Math.abs(delta)}${item.unit}（待洗 +${Math.abs(delta)}）`;
+          } else {
+            updatedItem = null;
+            summary = `${room.room_number}房核减 ${Math.abs(delta)}${item.unit}`;
+          }
         } else if (syncMode === 'to_damaged' && delta < 0) {
           updatedItem.damaged_qty += Math.abs(delta);
           summary = `${room.room_number}房报损 ${Math.abs(delta)}${item.unit}（报废 +${Math.abs(delta)}）`;
@@ -721,6 +798,7 @@ export function useInventoryStore() {
         muts.push({ table: 'homestay_items', op: 'upsert', payload: updatedItem as unknown as Record<string, unknown> });
       }
       enqueueMutations(muts);
+      return { ok: true, message: summary };
     },
     [createLog, enqueueMutations]
   );
@@ -794,46 +872,59 @@ export function useInventoryStore() {
     [createLog, enqueueMutations]
   );
 
-  // One-tap refill room back to standard from clean warehouse stock
+  // One-tap refill room back to standard from clean warehouse stock (strict conservation)
   const refillRoomToStandard = useCallback(
-    (roomId: string) => {
+    (roomId: string): { filledCount: number; shortages: string[] } => {
       const room = dataRef.current.rooms.find((r) => r.id === roomId);
-      if (!room) return 0;
+      if (!room) return { filledCount: 0, shortages: [] };
 
       const now = new Date().toISOString();
       const itemMap = new Map(dataRef.current.items.map((i) => [i.id, { ...i }]));
       const updatedStocks: RoomStock[] = [];
       const touchedItemIds = new Set<string>();
       const summaryParts: string[] = [];
+      const shortages: string[] = [];
 
       for (const stock of dataRef.current.roomStocks) {
         if (stock.room_id !== roomId) continue;
-        const need = stock.standard_qty - stock.current_qty;
+        const need = Math.max(0, stock.standard_qty - stock.current_qty);
         if (need <= 0 && stock.condition === 'good') continue;
 
         const item = itemMap.get(stock.item_id);
         if (!item) continue;
 
+        let moved = 0;
         if (need > 0) {
-          item.clean_qty = Math.max(0, item.clean_qty - need);
-          item.updated_at = now;
-          touchedItemIds.add(item.id);
-          summaryParts.push(`${item.name}+${need}${item.unit}`);
+          moved = Math.min(need, item.clean_qty);
+          if (moved > 0) {
+            item.clean_qty -= moved;
+            item.updated_at = now;
+            touchedItemIds.add(item.id);
+            summaryParts.push(`${item.name}+${moved}${item.unit}`);
+          }
+          if (moved < need) {
+            shortages.push(`${item.name}缺${need - moved}${item.unit}`);
+          }
         }
 
         updatedStocks.push({
           ...stock,
-          current_qty: Math.max(stock.current_qty, stock.standard_qty),
-          condition: 'good',
+          current_qty: stock.current_qty + moved,
+          condition: moved < need ? stock.condition : 'good',
           updated_at: now,
         });
       }
 
-      const updatedRoom: Room = { ...room, status: 'vacant_clean', updated_at: now };
+      const nextStatus: RoomStatus = shortages.length === 0 ? 'vacant_clean' : room.status;
+      const updatedRoom: Room = { ...room, status: nextStatus, updated_at: now };
       const log = createLog(
         'room_refill',
         `${room.room_number}房 标配补齐`,
-        summaryParts.length > 0 ? `从干净库存领用：${summaryParts.join('，')}` : '确认房间达标并设为空净',
+        summaryParts.length > 0
+          ? `从仓库领用：${summaryParts.join('，')}${shortages.length > 0 ? `（库存不足：${shortages.join('、')}）` : ''}`
+          : shortages.length > 0
+            ? `仓库库存不足，未能补齐：${shortages.join('、')}`
+            : '确认房间达标并设为空净',
         { roomId: room.id, roomNumber: room.room_number }
       );
 
@@ -862,7 +953,7 @@ export function useInventoryStore() {
         { table: 'homestay_logs', op: 'upsert', payload: log as unknown as Record<string, unknown> },
       ];
       enqueueMutations(muts);
-      return updatedStocks.length;
+      return { filledCount: summaryParts.length, shortages };
     },
     [createLog, enqueueMutations]
   );

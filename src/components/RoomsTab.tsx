@@ -12,6 +12,7 @@ import {
   TriangleAlert,
   X,
 } from 'lucide-react';
+import type { ActionResult } from '../store/useInventoryStore';
 import {
   CATEGORY_LABELS,
   ROOM_STATUS_LABELS,
@@ -44,9 +45,9 @@ interface RoomsTabProps {
     patch: { current_qty?: number; standard_qty?: number; condition?: RoomStockCondition },
     syncMode?: 'none' | 'from_clean' | 'to_dirty' | 'to_damaged',
     note?: string
-  ) => void;
+  ) => ActionResult;
   onCheckoutDirty: (roomId: string) => number;
-  onRefillStandard: (roomId: string) => number;
+  onRefillStandard: (roomId: string) => { filledCount: number; shortages: string[] };
   onToast: (msg: string) => void;
 }
 
@@ -224,8 +225,12 @@ export function RoomsTab({
             <button
               type="button"
               onClick={() => {
-                onRefillStandard(selectedRoom.id);
-                onToast(`${selectedRoom.room_number}房已按标配补齐，已扣减干净库存`);
+                const res = onRefillStandard(selectedRoom.id);
+                if (res.shortages.length > 0) {
+                  onToast(`部分物资仓库库存不足：${res.shortages.join('、')}`);
+                } else {
+                  onToast(`${selectedRoom.room_number}房已按标配补齐，已扣减仓库库存`);
+                }
               }}
               className="flex items-center justify-center gap-1.5 rounded-xl bg-emerald-600 py-2.5 text-xs font-bold text-white shadow-2xs active:bg-emerald-700"
             >
@@ -296,15 +301,16 @@ export function RoomsTab({
                       </div>
                       <button
                         type="button"
-                        onClick={() =>
-                          onAdjustRoomStock(
+                        onClick={() => {
+                          const res = onAdjustRoomStock(
                             selectedRoom.id,
                             item.id,
                             { current_qty: stock.current_qty + 1 },
                             'from_clean',
                             '房内补充'
-                          )
-                        }
+                          );
+                          if (!res.ok) onToast(res.message);
+                        }}
                         className="flex h-10 w-10 items-center justify-center rounded-xl bg-teal-700 text-lg font-bold text-white active:bg-teal-800"
                       >
                         +

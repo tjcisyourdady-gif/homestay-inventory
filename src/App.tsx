@@ -194,11 +194,9 @@ export default function App() {
               store.deleteItem(id);
               showToast('已删除物资');
             }}
-            onTransfer={(id, action, qty, note) => {
-              store.transferItemStatus(id, action, qty, note);
-              showToast('状态流转已登记');
-            }}
+            onTransfer={(id, action, qty, note) => store.transferItemStatus(id, action, qty, note)}
             onOpenRoom={handleOpenRoom}
+            onToast={showToast}
           />
         )}
 

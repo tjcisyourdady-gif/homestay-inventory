@@ -209,23 +209,15 @@ export function StocktakeTab({
                     </span>
                   </div>
 
-                  <div className="mt-3 grid grid-cols-3 gap-2">
-                    {(
-                      [
-                        ['clean_qty', '干净库存', item.clean_qty, 'text-emerald-700'],
-                        ['dirty_qty', '待洗', item.dirty_qty, 'text-amber-700'],
-                        ['washing_qty', '送洗中', item.washing_qty, 'text-indigo-700'],
-                      ] as const
-                    ).map(([field, label, expected, labelColor]) => {
-                      if (item.category !== 'linen' && field !== 'clean_qty') {
-                        return (
-                          <div key={field} className="rounded-xl bg-slate-50 p-2 text-center opacity-50">
-                            <p className="text-[10px] text-slate-400">{label}</p>
-                            <p className="mt-1 text-xs font-semibold text-slate-400">-</p>
-                          </div>
-                        );
-                      }
-                      return (
+                  {item.category === 'linen' ? (
+                    <div className="mt-3 grid grid-cols-3 gap-2">
+                      {(
+                        [
+                          ['clean_qty', '干净库存', item.clean_qty, 'text-emerald-700'],
+                          ['dirty_qty', '待洗', item.dirty_qty, 'text-amber-700'],
+                          ['washing_qty', '送洗中', item.washing_qty, 'text-indigo-700'],
+                        ] as const
+                      ).map(([field, label, expected, labelColor]) => (
                         <div key={field} className="rounded-xl bg-slate-50 p-2">
                           <div className="flex items-center justify-between text-[10px]">
                             <span className={`font-semibold ${labelColor}`}>{label}</span>
@@ -255,9 +247,39 @@ export function StocktakeTab({
                             </button>
                           </div>
                         </div>
-                      );
-                    })}
-                  </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="mt-3 flex items-center justify-between rounded-xl bg-slate-50 px-3 py-2.5">
+                      <div>
+                        <span className="text-xs font-semibold text-emerald-700">仓库可用实盘</span>
+                        <span className="ml-2 text-[11px] text-slate-400">账面：{item.clean_qty} {item.unit}</span>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => updateField(item.id, 'clean_qty', d.clean_qty - 1)}
+                          className="flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 bg-white font-bold active:bg-slate-100"
+                        >
+                          -
+                        </button>
+                        <input
+                          type="number"
+                          min={0}
+                          value={d.clean_qty}
+                          onChange={(e) => updateField(item.id, 'clean_qty', parseInt(e.target.value, 10) || 0)}
+                          className="w-14 bg-transparent text-center text-base font-bold outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => updateField(item.id, 'clean_qty', d.clean_qty + 1)}
+                          className="flex h-8 w-8 items-center justify-center rounded-lg bg-teal-700 font-bold text-white active:bg-teal-800"
+                        >
+                          +
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               );
             })}
