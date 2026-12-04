@@ -72,7 +72,7 @@ jobs:
           KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
           if [ -n "$KS_B64" ]; then
-            echo "$KS_B64" | base64 -d > "$GITHUB_WORKSPACE/android/app/release.keystore"
+            printf '%s' "$KS_B64" | tr -d '[:space:]' | base64 -d > "$GITHUB_WORKSPACE/android/app/release.keystore"
             echo "path=$GITHUB_WORKSPACE/android/app/release.keystore" >> "$GITHUB_OUTPUT"
           fi
 
